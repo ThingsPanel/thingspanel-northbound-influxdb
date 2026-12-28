@@ -1,0 +1,321 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const contract = "northbound-connector/v1"
+const connectorID = "io.thingspanel.sink.influxdb"
+
+type config struct {
+	Endpoint    string `json:"endpoint"`
+	Org         string `json:"org"`
+	Bucket      string `json:"bucket"`
+	Measurement string `json:"measurement"`
+}
+type item struct {
+	DeliveryID string          `json:"deliveryId"`
+	EventID    string          `json:"eventId"`
+	DeviceID   string          `json:"deviceId"`
+	EventType  string          `json:"eventType"`
+	OccurredAt time.Time       `json:"occurredAt"`
+	Data       json.RawMessage `json:"data"`
+}
+type request struct {
+	Version      string            `json:"contractVersion"`
+	ConnectionID string            `json:"connectionId"`
+	InstanceID   string            `json:"instanceId"`
+	PipelineID   string            `json:"pipelineId"`
+	Config       json.RawMessage   `json:"config"`
+	Secrets      map[string]string `json:"secrets"`
+	Items        []item            `json:"items"`
+}
+type result struct {
+	DeliveryID string         `json:"deliveryId"`
+	Status     string         `json:"status"`
+	Ack        string         `json:"ackLevel,omitempty"`
+	Code       string         `json:"errorCode,omitempty"`
+	Safe       bool           `json:"safeToRetry"`
+	Receipt    map[string]int `json:"receipt,omitempty"`
+	Retry      int            `json:"retryAfterMs,omitempty"`
+}
+type instance struct {
+	c                 config
+	token, connection string
+	target            *url.URL
+}
+type sink struct {
+	mu        sync.RWMutex
+	instances map[string]instance
+	endpoint  string
+	client    *http.Client
+	token     string
+	slots     chan struct{}
+}
+
+func newSink(token, endpoint string) *sink {
+	return &sink{token: token, endpoint: endpoint, instances: map[string]instance{}, client: &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: &http.Transport{Proxy: nil}}, slots: make(chan struct{}, 4)}
+}
+func valid(s string) bool { return len(s) > 0 && len(s) <= 128 && !strings.ContainsAny(s, "\r\n\x00") }
+func (s *sink) parse(r request) (instance, error) {
+	var c config
+	if err := json.Unmarshal(r.Config, &c); err != nil {
+		return instance{}, errors.New("invalid config")
+	}
+	if !valid(c.Org) || !valid(c.Bucket) || !valid(c.Measurement) || !valid(r.Secrets["token"]) {
+		return instance{}, errors.New("required fields missing or invalid")
+	}
+	u, e := url.Parse(c.Endpoint)
+	if e != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || (u.Scheme != "https" && u.Scheme != "http") || strings.TrimRight(c.Endpoint, "/") != strings.TrimRight(s.endpoint, "/") {
+		return instance{}, errors.New("endpoint not operator-allowlisted")
+	}
+	if u.Scheme == "http" {
+		if ip := net.ParseIP(u.Hostname()); ip == nil || !ip.IsLoopback() {
+			return instance{}, errors.New("HTTPS required except local loopback")
+		}
+	}
+	u.Path = "/api/v2/write"
+	q := url.Values{"org": {c.Org}, "bucket": {c.Bucket}, "precision": {"ns"}}
+	u.RawQuery = q.Encode()
+	return instance{c: c, token: r.Secrets["token"], connection: r.ConnectionID, target: u}, nil
+}
+func escape(s string) string {
+	return strings.NewReplacer("\\", "\\\\", ",", "\\,", " ", "\\ ", "=", "\\=").Replace(s)
+}
+func value(v any) (string, bool) {
+	switch x := v.(type) {
+	case json.Number:
+		if _, e := strconv.ParseInt(string(x), 10, 64); e == nil {
+			return string(x) + "i", true
+		}
+		if _, e := strconv.ParseFloat(string(x), 64); e == nil {
+			return string(x), true
+		}
+	case bool:
+		return strconv.FormatBool(x), true
+	case string:
+		if len(x) <= 1024 && !strings.ContainsAny(x, "\r\n\x00") {
+			return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(x) + `"`, true
+		}
+	}
+	return "", false
+}
+func line(in instance, it item) (string, error) {
+	if it.EventType != "telemetry" || !valid(it.DeviceID) || !valid(it.EventID) || it.OccurredAt.IsZero() || it.OccurredAt.Year() < 1970 || it.OccurredAt.Year() > 2261 || len(it.Data) > 262144 {
+		return "", errors.New("invalid telemetry identity or timestamp")
+	}
+	dec := json.NewDecoder(bytes.NewReader(it.Data))
+	dec.UseNumber()
+	var m map[string]any
+	if dec.Decode(&m) != nil || len(m) == 0 || len(m) > 128 {
+		return "", errors.New("data must be flat object with 1–128 fields")
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	fields := []string{}
+	for _, k := range keys {
+		if !valid(k) || k == "_field" || k == "_measurement" || k == "time" {
+			return "", errors.New("invalid field key")
+		}
+		v, ok := value(m[k])
+		if !ok {
+			return "", errors.New("unsupported field type")
+		}
+		fields = append(fields, escape(k)+"="+v)
+	}
+	return escape(in.c.Measurement) + ",device_id=" + escape(it.DeviceID) + ",event_id=" + escape(it.EventID) + " " + strings.Join(fields, ",") + " " + strconv.FormatInt(it.OccurredAt.UnixNano(), 10), nil
+}
+func (s *sink) write(ctx context.Context, r request) []result {
+	out := make([]result, len(r.Items))
+	s.mu.RLock()
+	in, ok := s.instances[r.InstanceID]
+	s.mu.RUnlock()
+	if !ok || in.connection != r.ConnectionID {
+		for i, v := range r.Items {
+			out[i] = result{DeliveryID: v.DeliveryID, Status: "permanent_failure", Code: "config_invalid"}
+		}
+		return out
+	}
+	if len(r.Items) > 100 {
+		for i, v := range r.Items {
+			out[i] = result{DeliveryID: v.DeliveryID, Status: "permanent_failure", Code: "batch_limit"}
+		}
+		return out
+	}
+	var lines []string
+	indexes := []int{}
+	size := 0
+	for i, v := range r.Items {
+		out[i].DeliveryID = v.DeliveryID
+		l, e := line(in, v)
+		if e != nil || size+len(l) > 1<<20 {
+			out[i].Status = "permanent_failure"
+			out[i].Code = "invalid_payload"
+			continue
+		}
+		size += len(l) + 1
+		lines = append(lines, l)
+		indexes = append(indexes, i)
+	}
+	if len(lines) == 0 {
+		return out
+	}
+	select {
+	case s.slots <- struct{}{}:
+		defer func() { <-s.slots }()
+	default:
+		for _, i := range indexes {
+			out[i].Status = "retryable_failure"
+			out[i].Safe = true
+			out[i].Code = "capacity_exceeded"
+		}
+		return out
+	}
+	req, e := http.NewRequestWithContext(ctx, "POST", in.target.String(), strings.NewReader(strings.Join(lines, "\n")))
+	if e != nil {
+		panic("validated endpoint")
+	}
+	req.Header.Set("Authorization", "Token "+in.token)
+	req.Header.Set("Content-Type", "text/plain; charset=utf-8")
+	resp, e := s.client.Do(req)
+	if e != nil {
+		for _, i := range indexes {
+			out[i].Status = "unknown"
+			out[i].Code = "target_result_unknown"
+		}
+		return out
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8192))
+	for _, i := range indexes {
+		v := &out[i]
+		v.Receipt = map[string]int{"status": resp.StatusCode}
+		switch {
+		case resp.StatusCode == 204:
+			v.Status = "delivered"
+			v.Ack = "destination_acked"
+		case resp.StatusCode == 401 || resp.StatusCode == 403:
+			v.Status = "permanent_failure"
+			v.Code = "authentication_failed"
+		case resp.StatusCode == 429 || resp.StatusCode == 503:
+			v.Status = "retryable_failure"
+			v.Safe = true
+			v.Code = "target_unavailable"
+		case resp.StatusCode == 400 || resp.StatusCode == 422:
+			v.Status = "unknown"
+			v.Code = "partial_write_possible"
+		case resp.StatusCode >= 400 && resp.StatusCode < 500:
+			v.Status = "permanent_failure"
+			v.Code = "http_4xx"
+		default:
+			v.Status = "unknown"
+			v.Code = "target_result_unknown"
+		}
+	}
+	return out
+}
+func respond(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+func (s *sink) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.token)) != 1 {
+		respond(w, 401, map[string]string{"error": "unauthorized"})
+		return
+	}
+	if r.Method == "GET" {
+		switch r.URL.Path {
+		case "/v1/health":
+			respond(w, 200, map[string]string{"status": "ok"})
+		case "/v1/describe":
+			respond(w, 200, json.RawMessage(`{"contractVersion":"northbound-connector/v1","id":"io.thingspanel.sink.influxdb","version":"1.0.0","displayName":"InfluxDB v2 telemetry sink","capabilities":{"eventTypes":["telemetry"],"batch":true,"ackLevel":"destination_acked","idempotency":"conditional","verify":false,"maxBatchEvents":100},"configSchema":{"type":"object","required":["endpoint","org","bucket","measurement"],"properties":{"endpoint":{"type":"string"},"org":{"type":"string"},"bucket":{"type":"string"},"measurement":{"type":"string"}}},"secretFields":["token"],"limits":{"maxBatchEvents":100,"maxPayloadBytes":1048576,"maxInFlight":4}}`))
+		default:
+			http.NotFound(w, r)
+		}
+		return
+	}
+	if r.Method != "POST" {
+		w.WriteHeader(405)
+		return
+	}
+	var q request
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2<<20))
+	if d.Decode(&q) != nil || q.Version != contract {
+		respond(w, 400, map[string]string{"error": "invalid contract request"})
+		return
+	}
+	switch r.URL.Path {
+	case "/v1/validate":
+		_, e := s.parse(q)
+		respond(w, 200, map[string]any{"ok": e == nil, "message": "configuration and credential structure only; no target credential check"})
+	case "/v1/open":
+		in, e := s.parse(q)
+		if e != nil || !valid(q.ConnectionID) {
+			respond(w, 200, map[string]any{"ok": false, "message": "invalid configuration"})
+			return
+		}
+		var b [16]byte
+		if _, e = rand.Read(b[:]); e != nil {
+			w.WriteHeader(500)
+			return
+		}
+		id := hex.EncodeToString(b[:])
+		s.mu.Lock()
+		if len(s.instances) >= 256 {
+			s.mu.Unlock()
+			respond(w, 200, map[string]any{"ok": false, "message": "instance capacity"})
+			return
+		}
+		s.instances[id] = in
+		s.mu.Unlock()
+		respond(w, 200, map[string]any{"ok": true, "instanceId": id})
+	case "/v1/write":
+		respond(w, 200, map[string]any{"contractVersion": contract, "results": s.write(r.Context(), q)})
+	case "/v1/close":
+		s.mu.Lock()
+		if in, ok := s.instances[q.InstanceID]; ok && in.connection == q.ConnectionID {
+			delete(s.instances, q.InstanceID)
+		}
+		s.mu.Unlock()
+		respond(w, 200, map[string]bool{"ok": true})
+	default:
+		http.NotFound(w, r)
+	}
+}
+func main() {
+	token := os.Getenv("NB_PLUGIN_TOKEN")
+	endpoint := os.Getenv("INFLUX_OPERATOR_ENDPOINT")
+	if token == "" || endpoint == "" {
+		log.Fatal("NB_PLUGIN_TOKEN and INFLUX_OPERATOR_ENDPOINT required")
+	}
+	addr := os.Getenv("NB_LISTEN_ADDR")
+	if addr == "" {
+		addr = "127.0.0.1:18086"
+	}
+	s := &http.Server{Addr: addr, Handler: newSink(token, endpoint), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 20 * time.Second, MaxHeaderBytes: 8192}
+	if err := s.ListenAndServe(); err != nil {
+		log.Fatal(fmt.Errorf("server failed: %w", err))
+	}
+}
