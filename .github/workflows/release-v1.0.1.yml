@@ -1,0 +1,59 @@
+name: Verified InfluxDB 1.0.1 release
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-v1.0.1.yml']
+permissions:
+  contents: read
+  packages: write
+jobs:
+  test-build-push:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.5'
+      - name: Test and vet
+        run: |
+          go mod verify
+          go test -race -count=1 ./...
+          go vet ./...
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve lowercase image path
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - name: Build and publish immutable multi-arch image
+        id: publish
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ${{ steps.image.outputs.name }}:v1.0.1
+      - name: Verify registry manifest
+        env:
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          repo="${GITHUB_REPOSITORY,,}"
+          image="ghcr.io/$repo@$DIGEST"
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          docker buildx imagetools inspect --raw "$image" > registry-index.json
+          jq -e '[.manifests[] | .platform | select(.os == "linux") | .architecture] | sort | unique | . == ["amd64","arm64"]' registry-index.json
+          echo "$image" > image-reference.txt
+          cat image-reference.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: registry-evidence
+          path: |
+            registry-index.json
+            image-reference.txt
