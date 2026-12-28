@@ -1,0 +1,15 @@
+Three delivery requests accepted by real InfluxDB: 22, 22.4, replay of 22
+,result,table,_start,_stop,_time,_value,_field,_measurement,device_id,event_id
+,_result,0,2026-12-28T02:19:30.164916883Z,2026-12-28T03:19:30.164916883Z,2026-12-28T03:19:28.843434Z,9223372036854775807,counter,telemetry_1_0_1,sensor,e1
+
+,result,table,_start,_stop,_time,_value,_field,_measurement,device_id,event_id
+,_result,1,2026-12-28T02:19:30.164916883Z,2026-12-28T03:19:30.164916883Z,2026-12-28T03:19:28.843434Z,22,temp,telemetry_1_0_1,sensor,e1
+
+,result,table,_start,_stop,_time,_value,_field,_measurement,device_id,event_id
+,_result,2,2026-12-28T02:19:30.164916883Z,2026-12-28T03:19:30.164916883Z,2026-12-28T03:19:28.843434Z,9223372036854775807,counter,telemetry_1_0_1,sensor,e2
+
+,result,table,_start,_stop,_time,_value,_field,_measurement,device_id,event_id
+,_result,3,2026-12-28T02:19:30.164916883Z,2026-12-28T03:19:30.164916883Z,2026-12-28T03:19:28.843434Z,22.4,temp,telemetry_1_0_1,sensor,e2
+
+
+PASS: same-shard integral/fractional values, exact signed max counter, distinct same-time events and replay dedupe.

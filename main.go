@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -26,10 +28,11 @@ const contract = "northbound-connector/v1"
 const connectorID = "io.thingspanel.sink.influxdb"
 
 type config struct {
-	Endpoint    string `json:"endpoint"`
-	Org         string `json:"org"`
-	Bucket      string `json:"bucket"`
-	Measurement string `json:"measurement"`
+	Endpoint    string            `json:"endpoint"`
+	Org         string            `json:"org"`
+	Bucket      string            `json:"bucket"`
+	Measurement string            `json:"measurement"`
+	FieldTypes  map[string]string `json:"fieldTypes,omitempty"`
 }
 type item struct {
 	DeliveryID string          `json:"deliveryId"`
@@ -83,6 +86,14 @@ func (s *sink) parse(r request) (instance, error) {
 	if !valid(c.Org) || !valid(c.Bucket) || !valid(c.Measurement) || !valid(r.Secrets["token"]) {
 		return instance{}, errors.New("required fields missing or invalid")
 	}
+	if len(c.FieldTypes) > 128 {
+		return instance{}, errors.New("too many field types")
+	}
+	for k, t := range c.FieldTypes {
+		if !validFieldKey(k) || (t != "float" && t != "integer" && t != "boolean" && t != "string") {
+			return instance{}, errors.New("invalid field type declaration")
+		}
+	}
 	u, e := url.Parse(c.Endpoint)
 	if e != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || (u.Scheme != "https" && u.Scheme != "http") || strings.TrimRight(c.Endpoint, "/") != strings.TrimRight(s.endpoint, "/") {
 		return instance{}, errors.New("endpoint not operator-allowlisted")
@@ -100,19 +111,57 @@ func (s *sink) parse(r request) (instance, error) {
 func escape(s string) string {
 	return strings.NewReplacer("\\", "\\\\", ",", "\\,", " ", "\\ ", "=", "\\=").Replace(s)
 }
-func value(v any) (string, bool) {
+func validFieldKey(k string) bool {
+	return valid(k) && k != "_field" && k != "_measurement" && k != "time"
+}
+
+// Numeric default is float, independent of JSON spelling. Explicit integer fields
+// keep signed 64-bit counters exact, including values beyond IEEE754 safe integer range.
+func value(v any, declared string) (string, bool) {
 	switch x := v.(type) {
 	case json.Number:
-		if _, e := strconv.ParseInt(string(x), 10, 64); e == nil {
-			return string(x) + "i", true
+		if declared != "" && declared != "float" && declared != "integer" {
+			return "", false
 		}
-		if _, e := strconv.ParseFloat(string(x), 64); e == nil {
-			return string(x), true
+		// Bound input before arbitrary-precision work (including exponents).
+		raw := string(x)
+		if len(raw) > 128 {
+			return "", false
 		}
+		if i := strings.IndexAny(raw, "eE"); i >= 0 {
+			exp, err := strconv.Atoi(raw[i+1:])
+			if err != nil || exp < -324 || exp > 308 {
+				return "", false
+			}
+		}
+		if declared == "integer" {
+			rat, ok := new(big.Rat).SetString(raw)
+			if !ok || !rat.IsInt() || !rat.Num().IsInt64() {
+				return "", false
+			}
+			return rat.Num().String() + "i", true
+		}
+		f, err := strconv.ParseFloat(raw, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return "", false
+		}
+		// Never silently round an ordinary large counter into a different value;
+		// callers should declare counters as integer. Floats use binary64 precision.
+		rat, ok := new(big.Rat).SetString(raw)
+		if !ok || (f == 0 && rat.Sign() != 0) {
+			return "", false
+		}
+		abs := new(big.Rat).Abs(rat)
+		if abs.Cmp(new(big.Rat).SetInt64(9007199254740991)) > 0 {
+			return "", false
+		}
+		return strconv.FormatFloat(f, 'g', -1, 64), true
 	case bool:
-		return strconv.FormatBool(x), true
+		if declared == "" || declared == "boolean" {
+			return strconv.FormatBool(x), true
+		}
 	case string:
-		if len(x) <= 1024 && !strings.ContainsAny(x, "\r\n\x00") {
+		if (declared == "" || declared == "string") && len(x) <= 1024 && !strings.ContainsAny(x, "\r\n\x00") {
 			return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(x) + `"`, true
 		}
 	}
@@ -135,10 +184,10 @@ func line(in instance, it item) (string, error) {
 	sort.Strings(keys)
 	fields := []string{}
 	for _, k := range keys {
-		if !valid(k) || k == "_field" || k == "_measurement" || k == "time" {
+		if !validFieldKey(k) {
 			return "", errors.New("invalid field key")
 		}
-		v, ok := value(m[k])
+		v, ok := value(m[k], in.c.FieldTypes[k])
 		if !ok {
 			return "", errors.New("unsupported field type")
 		}
@@ -250,7 +299,7 @@ func (s *sink) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "/v1/health":
 			respond(w, 200, map[string]string{"status": "ok"})
 		case "/v1/describe":
-			respond(w, 200, json.RawMessage(`{"contractVersion":"northbound-connector/v1","id":"io.thingspanel.sink.influxdb","version":"1.0.0","displayName":"InfluxDB v2 telemetry sink","capabilities":{"eventTypes":["telemetry"],"batch":true,"ackLevel":"destination_acked","idempotency":"conditional","verify":false,"maxBatchEvents":100},"configSchema":{"type":"object","required":["endpoint","org","bucket","measurement"],"properties":{"endpoint":{"type":"string"},"org":{"type":"string"},"bucket":{"type":"string"},"measurement":{"type":"string"}}},"secretFields":["token"],"limits":{"maxBatchEvents":100,"maxPayloadBytes":1048576,"maxInFlight":4}}`))
+			respond(w, 200, json.RawMessage(`{"contractVersion":"northbound-connector/v1","id":"io.thingspanel.sink.influxdb","version":"1.0.1","displayName":"InfluxDB v2 telemetry sink","capabilities":{"eventTypes":["telemetry"],"batch":true,"ackLevel":"destination_acked","idempotency":"conditional","verify":false,"maxBatchEvents":100},"configSchema":{"type":"object","required":["endpoint","org","bucket","measurement"],"properties":{"endpoint":{"type":"string"},"org":{"type":"string"},"bucket":{"type":"string"},"measurement":{"type":"string"},"fieldTypes":{"type":"object","additionalProperties":{"type":"string","enum":["float","integer","boolean","string"]},"maxProperties":128}}},"secretFields":["token"],"limits":{"maxBatchEvents":100,"maxPayloadBytes":1048576,"maxInFlight":4}}`))
 		default:
 			http.NotFound(w, r)
 		}

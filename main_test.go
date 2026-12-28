@@ -19,7 +19,7 @@ func TestWire(t *testing.T) {
 	dst := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		b, _ := io.ReadAll(r.Body)
-		if r.URL.Path != "/api/v2/write" || r.URL.Query().Get("bucket") != "test-bucket" || r.URL.Query().Get("precision") != "ns" || r.Header.Get("Authorization") != "Token mock-secret" || !strings.Contains(string(b), `temp=24.5,zero=0i`) {
+		if r.URL.Path != "/api/v2/write" || r.URL.Query().Get("bucket") != "test-bucket" || r.URL.Query().Get("precision") != "ns" || r.Header.Get("Authorization") != "Token mock-secret" || !strings.Contains(string(b), `temp=24.5,zero=0`) {
 			t.Errorf("unexpected destination request %s %s", r.URL.Path, b)
 		}
 		w.WriteHeader(int(code.Load()))
@@ -41,7 +41,7 @@ func TestWire(t *testing.T) {
 	if c, _ := call("GET", "/v1/health", nil, false); c != 401 {
 		t.Fatal(c)
 	}
-	if _, d := call("GET", "/v1/describe", nil, true); d["id"] != connectorID {
+	if _, d := call("GET", "/v1/describe", nil, true); d["id"] != connectorID || d["version"] != "1.0.1" {
 		t.Fatal(d)
 	}
 	cfg, _ := json.Marshal(config{Endpoint: dst.URL, Org: "test-org", Bucket: "test-bucket", Measurement: "telemetry"})
@@ -78,5 +78,42 @@ func TestConfigAndPayload(t *testing.T) {
 	_, e := line(instance{c: config{Measurement: "test"}}, item{DeviceID: "a\nb", EventID: "1", EventType: "telemetry", OccurredAt: time.Now(), Data: json.RawMessage(`{"a":1}`)})
 	if e == nil {
 		t.Fatal("newline")
+	}
+}
+
+func TestStableFieldEncoding(t *testing.T) {
+	cases := []struct {
+		input     any
+		typ, want string
+		ok        bool
+	}{
+		{json.Number("22"), "", "22", true},
+		{json.Number("22.4"), "", "22.4", true},
+		{json.Number("22.0"), "float", "22", true},
+		{json.Number("2.2e1"), "integer", "22i", true},
+		{json.Number("22.4"), "integer", "", false},
+		{json.Number("9223372036854775807"), "integer", "9223372036854775807i", true},
+		{json.Number("-9223372036854775808"), "integer", "-9223372036854775808i", true},
+		{json.Number("9223372036854775808"), "integer", "", false},
+		{json.Number("9007199254740993"), "", "", false},
+		{json.Number("9007199254740992.1"), "", "", false},
+		{json.Number("1e308"), "", "", false},
+		{json.Number("1e-324"), "", "", false},
+		{json.Number("1e999999999"), "integer", "", false},
+		{true, "boolean", "true", true},
+		{true, "float", "", false},
+		{"abc", "string", `"abc"`, true},
+		{"abc", "integer", "", false},
+	}
+	for _, c := range cases {
+		got, ok := value(c.input, c.typ)
+		if got != c.want || ok != c.ok {
+			t.Errorf("%v %q got %q %v want %q %v", c.input, c.typ, got, ok, c.want, c.ok)
+		}
+	}
+	s := newSink("fixture", "https://authorized.invalid")
+	cfg := `{"endpoint":"https://authorized.invalid","org":"test","bucket":"b","measurement":"m","fieldTypes":{"count":"invalid"}}`
+	if _, e := s.parse(request{Config: json.RawMessage(cfg), Secrets: map[string]string{"token": "x"}}); e == nil {
+		t.Fatal("unexpected invalid field type accepted")
 	}
 }
