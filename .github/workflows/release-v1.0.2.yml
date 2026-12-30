@@ -1,0 +1,76 @@
+name: Verified InfluxDB 1.0.2 release
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-v1.0.2.yml']
+permissions:
+  contents: write
+  packages: write
+concurrency:
+  group: influxdb-release-v1.0.2
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.5'
+      - name: Confirm exact validated implementation and unused version
+        run: |
+          set -euo pipefail
+          test "$(git hash-object main.go)" = 9b12685884a8a97b5da85fa02a6f3a18cd5e7174
+          [[ -z "$(git ls-remote --tags origin refs/tags/v1.0.2)" ]]
+          python3 - <<'PY'
+          import json, urllib.parse, urllib.request, urllib.error
+          repo='thingspanel/thingspanel-northbound-influxdb'
+          token=json.load(urllib.request.urlopen('https://ghcr.io/token?service=ghcr.io&scope='+urllib.parse.quote('repository:'+repo+':pull'),timeout=20))['token']
+          try:
+              urllib.request.urlopen(urllib.request.Request(f'https://ghcr.io/v2/{repo}/manifests/v1.0.2',headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json'}),timeout=20)
+          except urllib.error.HTTPError as e:
+              if e.code != 404: raise
+          else: raise SystemExit('v1.0.2 already exists; will not overwrite')
+          PY
+          go mod verify
+          go test -race -count=1 ./...
+          go vet ./...
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish exact version and dual architecture
+        id: publish
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: false
+          tags: ghcr.io/thingspanel/thingspanel-northbound-influxdb:v1.0.2
+      - name: Verify immutable registry index and tag source
+        env:
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/thingspanel/thingspanel-northbound-influxdb@$DIGEST"
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          docker buildx imagetools inspect --raw "$image" > registry-index.json
+          test "sha256:$(sha256sum registry-index.json | cut -d' ' -f1)" = "$DIGEST"
+          jq -e '[.manifests[] | .platform | select(.os == "linux") | .architecture] | sort | . == ["amd64","arm64"]' registry-index.json
+          echo "$image" > image-reference.txt
+          cat image-reference.txt
+          test -z "$(git ls-remote --tags origin refs/tags/v1.0.2)"
+          git tag v1.0.2 "$GITHUB_SHA"
+          git push origin refs/tags/v1.0.2
+          test "$(git ls-remote origin refs/tags/v1.0.2 | cut -f1)" = "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: registry-evidence-1.0.2
+          path: |
+            registry-index.json
+            image-reference.txt
