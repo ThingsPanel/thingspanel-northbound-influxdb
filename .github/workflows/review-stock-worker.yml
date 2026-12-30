@@ -1,0 +1,57 @@
+name: Exact released northbound worker and InfluxDB (review only)
+on:
+  push:
+    branches: ['review/stock-lifecycle-20261230']
+    paths: ['review/stock_worker_test.go.in','review/stock-worker-readback.py','.github/workflows/review-stock-worker.yml']
+permissions:
+  contents: read
+jobs:
+  released-worker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GOMAXPROCS: '2'
+      GOFLAGS: '-p=2'
+      NB_CONNECTORS: '[{"id":"io.thingspanel.sink.influxdb","version":"1.0.1","endpoint":"http://127.0.0.1:28887","token":"local-fixture-token","digest":"review-only"}]'
+      NB_SERVICE_TOKEN: review-fixture-only-source
+      NB_SECRET_KEY: isolated-test-only-encryption-material
+      NB_WORKERS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ThingsPanel/thingspanel-backend-community
+          ref: 333504939eac3723af937ed5e5171f3ecc3a0dc1
+          path: backend
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.9'
+          cache: false
+      - name: Install exact official pinned Encore CLI
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://d2f391esomvqpi.cloudfront.net/encore-1.58.6-linux_amd64.tar.gz -o "$RUNNER_TEMP/encore-cli.tar.gz"
+          echo "46add1a88eb02349e4ce51269fdade91c52e8fc044c972cc0ae40129a1eb91b2  $RUNNER_TEMP/encore-cli.tar.gz" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/encore"
+          tar -xzf "$RUNNER_TEMP/encore-cli.tar.gz" -C "$RUNNER_TEMP/encore"
+          echo "ENCORE_INSTALL=$RUNNER_TEMP/encore" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/encore/bin" >> "$GITHUB_PATH"
+      - name: Exact released worker, ledger and actual destination
+        run: |
+          set -euo pipefail
+          test "$(git -C backend rev-parse HEAD)" = 333504939eac3723af937ed5e5171f3ecc3a0dc1
+          CGO_ENABLED=0 go build -o /tmp/influx-review-app .
+          docker run -d --rm --name influx-worker-review -p 127.0.0.1:28886:8086 --tmpfs /var/lib/influxdb2 --tmpfs /etc/influxdb2 influxdb@sha256:d92a10e9e75aff18eca38ff3a8f0b4a800706a5dd44d1b0ece264af04458525b
+          trap 'docker stop influx-worker-review >/dev/null 2>&1 || true; if [[ -n "${pid:-}" ]]; then kill "$pid" 2>/dev/null || true; fi' EXIT
+          python3 review/stock-worker-readback.py setup
+          NB_PLUGIN_TOKEN=local-fixture-token NB_LISTEN_ADDR=127.0.0.1:28887 INFLUX_OPERATOR_ENDPOINT=http://127.0.0.1:28886 /tmp/influx-review-app >/tmp/influx-worker-plugin.log 2>&1 &
+          pid=$!
+          curl -fsS --retry 15 --retry-connrefused -H 'Authorization: Bearer local-fixture-token' http://127.0.0.1:28887/v1/health
+          cp review/stock_worker_test.go.in backend/encore-api/northbound/influx_stock_worker_review_test.go
+          (cd backend/encore-api && encore test -p=1 -count=1 -v ./northbound -run '^TestInfluxStockWorkerSustainedLifecycle$') | tee /tmp/stock-worker-review.log
+          grep -q 'PASS 300 actual released northbound inbox/claim/deliver cycles' /tmp/stock-worker-review.log
+          ! grep -q -- '--- SKIP:' /tmp/stock-worker-review.log
+          python3 review/stock-worker-readback.py readback
