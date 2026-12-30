@@ -2,7 +2,7 @@ name: InfluxDB stock lifecycle review (no publication)
 on:
   push:
     branches: ['review/stock-lifecycle-20261230']
-    paths: ['main.go','lifecycle_test.go','review/stock-lifecycle-integration.py','.github/workflows/review-lifecycle.yml']
+    paths: ['main.go','main_test.go','budget_test.go','lifecycle_test.go','review/stock-lifecycle-integration.py','.github/workflows/review-lifecycle.yml']
   pull_request:
     branches: [main]
 permissions:

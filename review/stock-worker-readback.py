@@ -25,5 +25,8 @@ elif sys.argv[1]=='readback':
         if '_value' in r:header=r;continue
         rows.append(dict(zip(header,r)))
     assert sorted((r['event_id'],float(r['_value'])) for r in rows if r['_field']=='temp')==[('official-batch-%03d'%i,float(i)) for i in range(300)]
-    print('PASS real destination readback exactly all 300 worker events; foreign event absent.')
+    assert sorted((r['event_id'],float(r['_value'])) for r in rows if r['_field']=='seq')==[('official-large-%03d'%i,float(i)) for i in range(20)]
+    assert sorted(r['event_id'] for r in rows if r['_field']=='str63' and r['_value']=='a'*1024)==['official-large-%03d'%i for i in range(20)]
+    assert all(r['event_id'] != 'official-foreign' for r in rows)
+    print('PASS real destination readback exactly all 300 worker events and 20 large retried events; foreign event absent.')
 else:raise ValueError('unknown mode')

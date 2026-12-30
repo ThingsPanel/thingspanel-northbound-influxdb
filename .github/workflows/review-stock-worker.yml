@@ -2,7 +2,7 @@ name: Exact released northbound worker and InfluxDB (review only)
 on:
   push:
     branches: ['review/stock-lifecycle-20261230']
-    paths: ['review/stock_worker_test.go.in','review/stock-worker-readback.py','.github/workflows/review-stock-worker.yml']
+    paths: ['main.go','budget_test.go','review/stock_worker_test.go.in','review/stock-worker-readback.py','.github/workflows/review-stock-worker.yml']
 permissions:
   contents: read
 jobs:
@@ -12,7 +12,7 @@ jobs:
     env:
       GOMAXPROCS: '2'
       GOFLAGS: '-p=2'
-      NB_CONNECTORS: '[{"id":"io.thingspanel.sink.influxdb","version":"1.0.1","endpoint":"http://127.0.0.1:28887","token":"local-fixture-token","digest":"review-only"}]'
+      NB_CONNECTORS: '[{"id":"io.thingspanel.sink.influxdb","version":"1.0.2","endpoint":"http://127.0.0.1:28887","token":"local-fixture-token","digest":"review-only"}]'
       NB_SERVICE_TOKEN: review-fixture-only-source
       NB_SECRET_KEY: isolated-test-only-encryption-material
       NB_WORKERS: '1'

@@ -220,12 +220,24 @@ func (s *sink) write(ctx context.Context, r request) []result {
 	for i, v := range r.Items {
 		out[i].DeliveryID = v.DeliveryID
 		l, e := line(in, v)
-		if e != nil || size+len(l) > 1<<20 {
+		if e != nil || len(l) > 1<<20 {
 			out[i].Status = "permanent_failure"
 			out[i].Code = "invalid_payload"
 			continue
 		}
-		size += len(l) + 1
+		// The aggregate limit is backpressure, not malformed telemetry.
+		// These items have not reached the destination and can safely retry.
+		n := len(l)
+		if len(lines) > 0 {
+			n++ // newline separator
+		}
+		if size+n > 1<<20 {
+			out[i].Status = "retryable_failure"
+			out[i].Code = "capacity_exceeded"
+			out[i].Safe = true
+			continue
+		}
+		size += n
 		lines = append(lines, l)
 		indexes = append(indexes, i)
 	}
@@ -301,7 +313,7 @@ func (s *sink) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "/v1/health":
 			respond(w, 200, map[string]string{"status": "ok"})
 		case "/v1/describe":
-			respond(w, 200, json.RawMessage(`{"contractVersion":"northbound-connector/v1","id":"io.thingspanel.sink.influxdb","version":"1.0.1","displayName":"InfluxDB v2 telemetry sink","capabilities":{"eventTypes":["telemetry"],"batch":true,"ackLevel":"destination_acked","idempotency":"conditional","verify":false,"maxBatchEvents":100},"configSchema":{"type":"object","required":["endpoint","org","bucket","measurement"],"properties":{"endpoint":{"type":"string"},"org":{"type":"string"},"bucket":{"type":"string"},"measurement":{"type":"string"},"fieldTypes":{"type":"object","additionalProperties":{"type":"string","enum":["float","integer","boolean","string"]},"maxProperties":128}}},"secretFields":["token"],"limits":{"maxBatchEvents":100,"maxPayloadBytes":1048576,"maxInFlight":4}}`))
+			respond(w, 200, json.RawMessage(`{"contractVersion":"northbound-connector/v1","id":"io.thingspanel.sink.influxdb","version":"1.0.2","displayName":"InfluxDB v2 telemetry sink","capabilities":{"eventTypes":["telemetry"],"batch":true,"ackLevel":"destination_acked","idempotency":"conditional","verify":false,"maxBatchEvents":100},"configSchema":{"type":"object","required":["endpoint","org","bucket","measurement"],"properties":{"endpoint":{"type":"string"},"org":{"type":"string"},"bucket":{"type":"string"},"measurement":{"type":"string"},"fieldTypes":{"type":"object","additionalProperties":{"type":"string","enum":["float","integer","boolean","string"]},"maxProperties":128}}},"secretFields":["token"],"limits":{"maxBatchEvents":100,"maxPayloadBytes":1048576,"maxInFlight":4}}`))
 		default:
 			http.NotFound(w, r)
 		}

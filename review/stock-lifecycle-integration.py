@@ -17,7 +17,7 @@ s,body=call(BASE+'/api/v2/setup',dict(username='fixtureuser',password='fixture-o
 assert s==201,(s,body)
 def request(path,q=None):
  return json.loads(call(PLUGIN+'/v1/'+path,q,'Bearer '+NB)[1])
-assert request('describe')['version']=='1.0.1'
+assert request('describe')['version']=='1.0.2'
 q=dict(contractVersion='northbound-connector/v1',connectionId='t1',config=dict(endpoint=BASE,org='isolated',bucket='fixture',measurement='telemetry_1_0_1',fieldTypes=dict(counter='integer')),secrets=dict(token=TOKEN))
 assert request('validate',q)['ok']
 q['instanceId']=request('open',q)['instanceId']

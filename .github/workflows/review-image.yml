@@ -1,0 +1,36 @@
+name: InfluxDB 1.0.2 candidate container runtime (no publication)
+on:
+  push:
+    branches: ['review/stock-lifecycle-20261230']
+    paths: ['main.go','Dockerfile','.github/workflows/review-image.yml']
+permissions:
+  contents: read
+jobs:
+  image:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build exact release Dockerfile and verify non-root runtime
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          docker build --platform "linux/$ARCH" -t influx-review:1.0.2 .
+          test "$(docker image inspect influx-review:1.0.2 --format '{{.Architecture}}/{{.Config.User}}')" = "$ARCH/10001"
+          docker run -d --rm --name influx-image-review --read-only --cap-drop ALL --security-opt no-new-privileges --network host -e NB_PLUGIN_TOKEN=fixture-only -e NB_LISTEN_ADDR=127.0.0.1:28887 -e INFLUX_OPERATOR_ENDPOINT=http://127.0.0.1:28886 influx-review:1.0.2
+          trap 'docker stop influx-image-review >/dev/null 2>&1 || true' EXIT
+          curl -fsS --retry 15 --retry-connrefused -H 'Authorization: Bearer fixture-only' http://127.0.0.1:28887/v1/health
+          curl -fsS -H 'Authorization: Bearer fixture-only' http://127.0.0.1:28887/v1/describe | jq -e '.version=="1.0.2" and .id=="io.thingspanel.sink.influxdb"'
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:28887/v1/health)" = 401
+          docker exec influx-image-review id -u | grep -Fx 10001
