@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -66,16 +67,17 @@ type instance struct {
 	target            *url.URL
 }
 type sink struct {
-	mu        sync.RWMutex
-	instances map[string]instance
-	endpoint  string
-	client    *http.Client
-	token     string
-	slots     chan struct{}
+	mu          sync.RWMutex
+	instances   map[string]instance
+	connections map[string]string // connection ID -> current generation
+	endpoint    string
+	client      *http.Client
+	token       string
+	slots       chan struct{}
 }
 
 func newSink(token, endpoint string) *sink {
-	return &sink{token: token, endpoint: endpoint, instances: map[string]instance{}, client: &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: &http.Transport{Proxy: nil}}, slots: make(chan struct{}, 4)}
+	return &sink{token: token, endpoint: endpoint, instances: map[string]instance{}, connections: map[string]string{}, client: &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: &http.Transport{Proxy: nil}}, slots: make(chan struct{}, 4)}
 }
 func valid(s string) bool { return len(s) > 0 && len(s) <= 128 && !strings.ContainsAny(s, "\r\n\x00") }
 func (s *sink) parse(r request) (instance, error) {
@@ -325,19 +327,39 @@ func (s *sink) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			respond(w, 200, map[string]any{"ok": false, "message": "invalid configuration"})
 			return
 		}
-		var b [16]byte
-		if _, e = rand.Read(b[:]); e != nil {
-			w.WriteHeader(500)
-			return
-		}
-		id := hex.EncodeToString(b[:])
+		// Stock workers reopen before every batch. Reuse only an identical
+		// generation; changed configuration/credentials invalidate its old handle.
 		s.mu.Lock()
-		if len(s.instances) >= 256 {
+		previousID, exists := s.connections[q.ConnectionID]
+		if exists {
+			previous := s.instances[previousID]
+			if reflect.DeepEqual(previous.c, in.c) && subtle.ConstantTimeCompare([]byte(previous.token), []byte(in.token)) == 1 {
+				s.mu.Unlock()
+				respond(w, 200, map[string]any{"ok": true, "instanceId": previousID})
+				return
+			}
+		} else if len(s.instances) >= 256 {
 			s.mu.Unlock()
 			respond(w, 200, map[string]any{"ok": false, "message": "instance capacity"})
 			return
 		}
+		var b [16]byte
+		if _, e = rand.Read(b[:]); e != nil {
+			s.mu.Unlock()
+			w.WriteHeader(500)
+			return
+		}
+		id := hex.EncodeToString(b[:])
+		if _, collision := s.instances[id]; collision {
+			s.mu.Unlock()
+			w.WriteHeader(500)
+			return
+		}
+		if exists {
+			delete(s.instances, previousID)
+		}
 		s.instances[id] = in
+		s.connections[q.ConnectionID] = id
 		s.mu.Unlock()
 		respond(w, 200, map[string]any{"ok": true, "instanceId": id})
 	case "/v1/write":
@@ -346,6 +368,7 @@ func (s *sink) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		if in, ok := s.instances[q.InstanceID]; ok && in.connection == q.ConnectionID {
 			delete(s.instances, q.InstanceID)
+			delete(s.connections, q.ConnectionID)
 		}
 		s.mu.Unlock()
 		respond(w, 200, map[string]bool{"ok": true})
