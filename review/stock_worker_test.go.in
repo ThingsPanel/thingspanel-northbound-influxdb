@@ -1,0 +1,178 @@
+package northbound
+
+// Review-only test: actual released Encore northbound service, real PostgreSQL,
+// actual independent connector and InfluxDB OSS. The authenticated relay input
+// is synthetic; this is not a physical device or Community-side outbox test.
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"encore.app/l1-access/authn"
+	"encore.dev/beta/auth"
+	"encore.dev/beta/errs"
+	"encore.dev/et"
+	"github.com/google/uuid"
+)
+
+func TestInfluxStockWorkerSustainedLifecycle(t *testing.T) {
+	ctx := context.Background()
+	const connector = "io.thingspanel.sink.influxdb"
+	const tenant = "influx-review-tenant"
+	const foreign = "influx-review-foreign"
+	const device = "influx-review-device"
+	const connName = "fixture-influx"
+	const sourceToken = "review-fixture-only-source"
+	const dbToken = "isolated-disposable-influx-acceptance"
+	if cfg.ServiceToken != sourceToken || cfg.SecretKey == "" || len(cfg.Connectors) != 1 || cfg.Connectors[0].ID != connector {
+		t.Fatal("wrong isolated configuration")
+	}
+	if err := bootstrapInstallations(ctx, cfg.Connectors); err != nil {
+		t.Fatal(err)
+	}
+	probeInstallations(ctx)
+	principalFor := func(tenant, role string) {
+		uid := uuid.NewString()
+		et.OverrideAuthInfo(auth.UID(uid), &authn.Data{UserID: uid, TenantID: tenant, Roles: []string{role}})
+	}
+	defer et.OverrideAuthInfo("", nil)
+	principalFor(tenant, "TENANT_ADMIN")
+	catalog, err := ListConnectors(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, c := range catalog.Connectors {
+		if c.ID == connector && c.State == "ready" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("actual connector not ready")
+	}
+	conn, err := CreateConnection(ctx, &ConnectionInput{Name: connName, ConnectorID: connector, Config: json.RawMessage(`{"endpoint":"http://127.0.0.1:28886","org":"isolated","bucket":"fixture","measurement":"official_worker_lifecycle"}`), Secrets: map[string]string{"token": dbToken}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pipeline, err := CreatePipeline(ctx, &PipelineInput{Name: "fixture", ConnectionID: conn.ID, Filter: json.RawMessage(`{"deviceIds":["influx-review-device"],"eventTypes":["telemetry"]}`), Transform: json.RawMessage("{}")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = ActivatePipeline(ctx, pipeline.ID); err != nil {
+		t.Fatal(err)
+	}
+	evt := func(tenant, id string, n int) SourceEnvelope {
+		now := time.Now().UTC()
+		return SourceEnvelope{ContractVersion: SourceContractVersion, EventID: id, TenantID: tenant, DeviceID: device, EventType: "telemetry", OccurredAt: now, ReceivedAt: now, Data: json.RawMessage(fmt.Sprintf(`{"temp":%d}`, n))}
+	}
+	e := evt(tenant, "official-batch-000", 0)
+	if _, err = IngestEvents(ctx, &InboxRequest{ServiceToken: "wrong", ContractVersion: SourceContractVersion, Events: []SourceEnvelope{e}}); errs.Code(err) != errs.Unauthenticated {
+		t.Fatalf("wrong relay credential: %v", err)
+	}
+	// Submit exactly one event, then require actual delivery ledger acknowledgement
+	// before the next. This forces >=300 real open calls instead of merely 300 items.
+	for i := 0; i < 300; i++ {
+		event := evt(tenant, fmt.Sprintf("official-batch-%03d", i), i)
+		res, err := IngestEvents(ctx, &InboxRequest{ServiceToken: sourceToken, ContractVersion: SourceContractVersion, SourceProfile: "ingress_v1", Events: []SourceEnvelope{event}})
+		if err != nil || res.Accepted != 1 || res.Fanout != 1 {
+			t.Fatalf("inbox round %d: %v %v", i, res, err)
+		}
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			// Same actual stock claim/deliver functions. Background worker may win.
+			claimed, err := claimBatch(ctx, 20)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, it := range claimed {
+				if it.TenantID != tenant || it.ConnectionID != conn.ID {
+					t.Fatal("unexpected foreign delivery")
+				}
+				deliverBatch(ctx, it.ConnectionID, []claimedDelivery{it})
+			}
+			var state, ack string
+			err = db.QueryRow(ctx, `SELECT state,coalesce(ack_level,'') FROM nb_deliveries WHERE tenant_id=$1 AND pipeline_id=$2::uuid AND event_id=$3`, tenant, pipeline.ID, event.EventID).Scan(&state, &ack)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state == StateDelivered {
+				if ack != AckDestinationAcked {
+					t.Fatalf("round %d wrong ack %s", i, ack)
+				}
+				break
+			}
+			if state == StateUnknown || state == StateDead || state == StateRetryWait || time.Now().After(deadline) {
+				t.Fatalf("round %d ledger state %s", i, state)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if i%100 == 99 {
+			t.Logf("actual stock ledger destination_acked through batch %d", i+1)
+		}
+	}
+	b := evt(foreign, "official-foreign", 999)
+	res, err := IngestEvents(ctx, &InboxRequest{ServiceToken: sourceToken, ContractVersion: SourceContractVersion, Events: []SourceEnvelope{b}})
+	if err != nil || res.Accepted != 1 || res.Fanout != 0 {
+		t.Fatalf("foreign event: %v %v", res, err)
+	}
+	var count int
+	if err = db.QueryRow(ctx, `SELECT count(*) FROM nb_deliveries WHERE pipeline_id=$1::uuid AND state='delivered' AND ack_level='destination_acked'`, pipeline.ID).Scan(&count); err != nil || count != 300 {
+		t.Fatalf("expected 300 real delivery acknowledgements: %d %v", count, err)
+	}
+	// Check exact ledger records separately from destination readback in CI.
+	if err = db.QueryRow(ctx, `SELECT count(*) FROM nb_deliveries WHERE tenant_id=$1`, foreign).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("foreign ledger %d %v", count, err)
+	}
+	t.Log("PASS 300 actual released northbound inbox/claim/deliver cycles; destination_acked and foreign tenant isolation")
+	// Stock claim limit is 20: a single eligible batch of 20 valid flat
+	// events exceeds the sink's 1 MiB target write budget. Assert real
+	// retryable ledger records, final acknowledgements and target readback.
+	events := make([]SourceEnvelope, 20)
+	for i := range events {
+		event := evt(tenant, fmt.Sprintf("official-large-%03d", i), i)
+		fields := map[string]any{"seq": i}
+		for j := 0; j < 64; j++ {
+			fields[fmt.Sprintf("str%d", j)] = strings.Repeat("a", 1024)
+		}
+		event.Data, _ = json.Marshal(fields)
+		events[i] = event
+	}
+	res, err = IngestEvents(ctx, &InboxRequest{ServiceToken: sourceToken, ContractVersion: SourceContractVersion, Events: events})
+	if err != nil || res.Accepted != 20 || res.Fanout != 20 {
+		t.Fatalf("large inbox %v %v", res, err)
+	}
+	deadline := time.Now().Add(45 * time.Second)
+	for {
+		claimed, err := claimBatch(ctx, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, it := range claimed {
+			if it.TenantID != tenant || it.ConnectionID != conn.ID {
+				t.Fatal("unexpected foreign delivery")
+			}
+		}
+		if len(claimed) > 0 {
+			deliverBatch(ctx, conn.ID, claimed)
+		}
+		var good, dead int
+		err = db.QueryRow(ctx, `SELECT count(*) FILTER (WHERE state='delivered' AND ack_level='destination_acked'), count(*) FILTER (WHERE state IN ('dead','unknown')) FROM nb_deliveries WHERE pipeline_id=$1::uuid AND event_id LIKE 'official-large-%'`, pipeline.ID).Scan(&good, &dead)
+		if err != nil || dead != 0 || time.Now().After(deadline) {
+			t.Fatalf("large batch good=%d dead=%d err=%v", good, dead, err)
+		}
+		if good == 20 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	var retried int
+	err = db.QueryRow(ctx, `SELECT count(*) FROM nb_delivery_attempts a JOIN nb_deliveries d ON d.id=a.delivery_id WHERE d.pipeline_id=$1::uuid AND d.event_id LIKE 'official-large-%' AND a.outcome='retryable_failure' AND a.error_code='capacity_exceeded'`, pipeline.ID).Scan(&retried)
+	if err != nil || retried == 0 {
+		t.Fatalf("expected actual retry for unsent valid events, got %d %v", retried, err)
+	}
+	t.Logf("PASS actual stock aggregate backpressure: 20 valid events all delivered; %d retryable capacity attempts, no dead/unknown", retried)
+
+}

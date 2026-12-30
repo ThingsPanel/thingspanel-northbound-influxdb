@@ -41,7 +41,7 @@ func TestWire(t *testing.T) {
 	if c, _ := call("GET", "/v1/health", nil, false); c != 401 {
 		t.Fatal(c)
 	}
-	if _, d := call("GET", "/v1/describe", nil, true); d["id"] != connectorID || d["version"] != "1.0.1" {
+	if _, d := call("GET", "/v1/describe", nil, true); d["id"] != connectorID || d["version"] != "1.0.2" {
 		t.Fatal(d)
 	}
 	cfg, _ := json.Marshal(config{Endpoint: dst.URL, Org: "test-org", Bucket: "test-bucket", Measurement: "telemetry"})

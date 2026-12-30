@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -66,16 +67,17 @@ type instance struct {
 	target            *url.URL
 }
 type sink struct {
-	mu        sync.RWMutex
-	instances map[string]instance
-	endpoint  string
-	client    *http.Client
-	token     string
-	slots     chan struct{}
+	mu          sync.RWMutex
+	instances   map[string]instance
+	connections map[string]string // connection ID -> current generation
+	endpoint    string
+	client      *http.Client
+	token       string
+	slots       chan struct{}
 }
 
 func newSink(token, endpoint string) *sink {
-	return &sink{token: token, endpoint: endpoint, instances: map[string]instance{}, client: &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: &http.Transport{Proxy: nil}}, slots: make(chan struct{}, 4)}
+	return &sink{token: token, endpoint: endpoint, instances: map[string]instance{}, connections: map[string]string{}, client: &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: &http.Transport{Proxy: nil}}, slots: make(chan struct{}, 4)}
 }
 func valid(s string) bool { return len(s) > 0 && len(s) <= 128 && !strings.ContainsAny(s, "\r\n\x00") }
 func (s *sink) parse(r request) (instance, error) {
@@ -218,12 +220,24 @@ func (s *sink) write(ctx context.Context, r request) []result {
 	for i, v := range r.Items {
 		out[i].DeliveryID = v.DeliveryID
 		l, e := line(in, v)
-		if e != nil || size+len(l) > 1<<20 {
+		if e != nil || len(l) > 1<<20 {
 			out[i].Status = "permanent_failure"
 			out[i].Code = "invalid_payload"
 			continue
 		}
-		size += len(l) + 1
+		// The aggregate limit is backpressure, not malformed telemetry.
+		// These items have not reached the destination and can safely retry.
+		n := len(l)
+		if len(lines) > 0 {
+			n++ // newline separator
+		}
+		if size+n > 1<<20 {
+			out[i].Status = "retryable_failure"
+			out[i].Code = "capacity_exceeded"
+			out[i].Safe = true
+			continue
+		}
+		size += n
 		lines = append(lines, l)
 		indexes = append(indexes, i)
 	}
@@ -299,7 +313,7 @@ func (s *sink) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "/v1/health":
 			respond(w, 200, map[string]string{"status": "ok"})
 		case "/v1/describe":
-			respond(w, 200, json.RawMessage(`{"contractVersion":"northbound-connector/v1","id":"io.thingspanel.sink.influxdb","version":"1.0.1","displayName":"InfluxDB v2 telemetry sink","capabilities":{"eventTypes":["telemetry"],"batch":true,"ackLevel":"destination_acked","idempotency":"conditional","verify":false,"maxBatchEvents":100},"configSchema":{"type":"object","required":["endpoint","org","bucket","measurement"],"properties":{"endpoint":{"type":"string"},"org":{"type":"string"},"bucket":{"type":"string"},"measurement":{"type":"string"},"fieldTypes":{"type":"object","additionalProperties":{"type":"string","enum":["float","integer","boolean","string"]},"maxProperties":128}}},"secretFields":["token"],"limits":{"maxBatchEvents":100,"maxPayloadBytes":1048576,"maxInFlight":4}}`))
+			respond(w, 200, json.RawMessage(`{"contractVersion":"northbound-connector/v1","id":"io.thingspanel.sink.influxdb","version":"1.0.2","displayName":"InfluxDB v2 telemetry sink","capabilities":{"eventTypes":["telemetry"],"batch":true,"ackLevel":"destination_acked","idempotency":"conditional","verify":false,"maxBatchEvents":100},"configSchema":{"type":"object","required":["endpoint","org","bucket","measurement"],"properties":{"endpoint":{"type":"string"},"org":{"type":"string"},"bucket":{"type":"string"},"measurement":{"type":"string"},"fieldTypes":{"type":"object","additionalProperties":{"type":"string","enum":["float","integer","boolean","string"]},"maxProperties":128}}},"secretFields":["token"],"limits":{"maxBatchEvents":100,"maxPayloadBytes":1048576,"maxInFlight":4}}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -325,19 +339,39 @@ func (s *sink) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			respond(w, 200, map[string]any{"ok": false, "message": "invalid configuration"})
 			return
 		}
-		var b [16]byte
-		if _, e = rand.Read(b[:]); e != nil {
-			w.WriteHeader(500)
-			return
-		}
-		id := hex.EncodeToString(b[:])
+		// Stock workers reopen before every batch. Reuse only an identical
+		// generation; changed configuration/credentials invalidate its old handle.
 		s.mu.Lock()
-		if len(s.instances) >= 256 {
+		previousID, exists := s.connections[q.ConnectionID]
+		if exists {
+			previous := s.instances[previousID]
+			if reflect.DeepEqual(previous.c, in.c) && subtle.ConstantTimeCompare([]byte(previous.token), []byte(in.token)) == 1 {
+				s.mu.Unlock()
+				respond(w, 200, map[string]any{"ok": true, "instanceId": previousID})
+				return
+			}
+		} else if len(s.instances) >= 256 {
 			s.mu.Unlock()
 			respond(w, 200, map[string]any{"ok": false, "message": "instance capacity"})
 			return
 		}
+		var b [16]byte
+		if _, e = rand.Read(b[:]); e != nil {
+			s.mu.Unlock()
+			w.WriteHeader(500)
+			return
+		}
+		id := hex.EncodeToString(b[:])
+		if _, collision := s.instances[id]; collision {
+			s.mu.Unlock()
+			w.WriteHeader(500)
+			return
+		}
+		if exists {
+			delete(s.instances, previousID)
+		}
 		s.instances[id] = in
+		s.connections[q.ConnectionID] = id
 		s.mu.Unlock()
 		respond(w, 200, map[string]any{"ok": true, "instanceId": id})
 	case "/v1/write":
@@ -346,6 +380,7 @@ func (s *sink) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		if in, ok := s.instances[q.InstanceID]; ok && in.connection == q.ConnectionID {
 			delete(s.instances, q.InstanceID)
+			delete(s.connections, q.ConnectionID)
 		}
 		s.mu.Unlock()
 		respond(w, 200, map[string]bool{"ok": true})
